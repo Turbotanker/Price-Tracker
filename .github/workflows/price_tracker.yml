@@ -1,0 +1,194 @@
+# GitHub Actions Workflow for Price Tracker
+# ==========================================
+#
+# This workflow runs the scraper and ETL pipeline on a schedule.
+# 
+# Features:
+# - Scheduled runs (twice daily by default)
+# - Manual trigger option
+# - Artifact storage for results
+# - Commit updated database back to repo (optional)
+
+name: Price Tracker Pipeline
+
+on:
+  # Scheduled runs (UTC time)
+  schedule:
+    # Run at 6:00 AM and 6:00 PM UTC daily
+    - cron: '0 6,18 * * *'
+  
+  # Manual trigger
+  workflow_dispatch:
+    inputs:
+      use_playwright:
+        description: 'Use Playwright browser for scraping'
+        required: false
+        default: false
+        type: boolean
+      load_sample:
+        description: 'Load sample data instead of scraping'
+        required: false
+        default: false
+        type: boolean
+
+# Environment variables
+env:
+  PYTHON_VERSION: '3.11'
+  DB_PATH: 'data/price_tracker.db'
+
+jobs:
+  scrape-and-process:
+    runs-on: ubuntu-latest
+    
+    steps:
+      # Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # Fetch full history for proper git operations
+          fetch-depth: 0
+      
+      # Set up Python
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+      
+      # Install dependencies
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      
+      # Install Playwright browsers (if using Playwright)
+      - name: Install Playwright browsers
+        if: ${{ github.event.inputs.use_playwright == 'true' }}
+        run: |
+          playwright install chromium
+          playwright install-deps chromium
+      
+      # Create data directory
+      - name: Create directories
+        run: |
+          mkdir -p data
+          mkdir -p logs
+      
+      # Download existing database (if exists)
+      - name: Download database artifact
+        uses: dawidd6/action-download-artifact@v3
+        with:
+          name: price-tracker-db
+          path: data/
+          if_no_artifact_found: warn
+        continue-on-error: true
+      
+      # Run scraper (or load sample data)
+      - name: Run scraper
+        if: ${{ github.event.inputs.load_sample != 'true' }}
+        run: |
+          if [ "${{ github.event.inputs.use_playwright }}" == "true" ]; then
+            python scraper.py --playwright --output data/scrape_results.json
+          else
+            python scraper.py --output data/scrape_results.json
+          fi
+        env:
+          SCRAPER_HEADLESS: 'true'
+      
+      # Load sample data (if requested)
+      - name: Load sample data
+        if: ${{ github.event.inputs.load_sample == 'true' }}
+        run: |
+          python etl.py --sample
+      
+      # Run ETL pipeline
+      - name: Run ETL pipeline
+        if: ${{ github.event.inputs.load_sample != 'true' }}
+        run: |
+          python etl.py --input data/scrape_results.json
+      
+      # Run analytics summary
+      - name: Generate analytics report
+        run: |
+          python analytics.py --all > data/analytics_report.txt 2>&1 || true
+          cat data/analytics_report.txt
+      
+      # Upload database as artifact
+      - name: Upload database artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: price-tracker-db
+          path: data/price_tracker.db
+          retention-days: 90
+      
+      # Upload scrape results
+      - name: Upload scrape results
+        uses: actions/upload-artifact@v4
+        if: ${{ github.event.inputs.load_sample != 'true' }}
+        with:
+          name: scrape-results-${{ github.run_number }}
+          path: |
+            data/scrape_results.json
+            data/analytics_report.txt
+            logs/
+          retention-days: 30
+      
+      # Check for price alerts
+      - name: Check price alerts
+        id: alerts
+        run: |
+          ALERTS=$(python analytics.py --alerts 2>&1 || echo "")
+          echo "alerts<<EOF" >> $GITHUB_OUTPUT
+          echo "$ALERTS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          if echo "$ALERTS" | grep -q "⚠️"; then
+            echo "has_alerts=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_alerts=false" >> $GITHUB_OUTPUT
+          fi
+      
+      # Create summary
+      - name: Create job summary
+        run: |
+          echo "## 📊 Price Tracker Run Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Run ID:** ${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Timestamp:** $(date -u +'%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          if [ -f "data/analytics_report.txt" ]; then
+            echo "### Analytics Report" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            cat data/analytics_report.txt >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          fi
+          
+          if [ "${{ steps.alerts.outputs.has_alerts }}" == "true" ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### ⚠️ Price Alerts" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "${{ steps.alerts.outputs.alerts }}" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          fi
+
+  # Optional: Deploy dashboard to Streamlit Cloud or similar
+  # Uncomment and configure as needed
+  # deploy-dashboard:
+  #   needs: scrape-and-process
+  #   runs-on: ubuntu-latest
+  #   if: github.ref == 'refs/heads/main'
+  #   
+  #   steps:
+  #     - name: Checkout
+  #       uses: actions/checkout@v4
+  #     
+  #     - name: Download database
+  #       uses: actions/download-artifact@v4
+  #       with:
+  #         name: price-tracker-db
+  #         path: data/
+  #     
+  #     - name: Deploy to Streamlit Cloud
+  #       # Configure Streamlit Cloud deployment
+  #       run: echo "Deploy step - configure as needed"
